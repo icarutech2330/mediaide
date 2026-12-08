@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+MediAide/__pycache__/
+MediAide/startup_log.txt
+MediAide/face_state.json
+venv/
+.env
+.env.*
+.DS_Store
+Thumbs.db
