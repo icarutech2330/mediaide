@@ -442,25 +442,37 @@ def open_camera():
         return
 
     # Try configured index first, then common alternatives.
-    for idx in [CAMERA_INDEX, 0, 1, 2]:
-        try:
-            cam = cv2.VideoCapture(idx)
-            cam.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-            cam.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-            time.sleep(0.2)
-            if cam.isOpened():
-                ok, _frame = cam.read()
-                if ok:
-                    camera = cam
-                    camera_status = f"opened (index {idx})"
-                    print(f"[CAMERA] USB camera opened at index {idx}.")
-                    return
-            cam.release()
-        except Exception:
-            pass
+    candidates = []
+    for idx in [CAMERA_INDEX, 0, 1, 2, 10, 12]:
+        if idx not in candidates:
+            candidates.append(idx)
+
+    backends = []
+    # Prefer V4L2 on Linux (more reliable for USB webcams on Raspberry Pi)
+    if hasattr(cv2, "CAP_V4L2"):
+        backends.append(("V4L2", cv2.CAP_V4L2))
+    backends.append(("default", None))
+
+    for idx in candidates:
+        for backend_name, backend in backends:
+            try:
+                cam = cv2.VideoCapture(idx, backend) if backend is not None else cv2.VideoCapture(idx)
+                cam.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+                cam.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+                time.sleep(0.2)
+                if cam.isOpened():
+                    ok, _frame = cam.read()
+                    if ok and _frame is not None:
+                        camera = cam
+                        camera_status = f"opened (index {idx}, {backend_name})"
+                        print(f"[CAMERA] USB camera opened at index {idx} using {backend_name}.")
+                        return
+                cam.release()
+            except Exception:
+                pass
 
     camera = None
-    camera_status = "no camera found (check /dev/video* and close other camera apps)"
+    camera_status = "no usable camera found (saw /dev/video nodes but could not read frames)"
     print(f"[CAMERA] {camera_status}")
 
 
