@@ -32,7 +32,7 @@ import threading
 import time
 from typing import Optional
 
-from flask import Flask, Response, jsonify, render_template_string, request
+from flask import Flask, Response, jsonify, render_template, request
 
 # Reuse the proven sensor code (same as rpi_health_sensors.py)
 from rpi_health_sensors import (
@@ -134,6 +134,9 @@ def face_state_writer() -> None:
 # -----------------------------
 GPIO = None
 GPIO_AVAILABLE = False
+motor_lock = threading.RLock()
+motor_deadline = 0.0
+MOTOR_TIMEOUT = 0.8
 
 try:
     import RPi.GPIO as GPIO  # type: ignore
@@ -151,15 +154,15 @@ except Exception as e:
 
 
 def _set_motor(a, b, c, d, name: str) -> None:
-    with state_lock:
-        robot_state["motor"] = name
-    if not GPIO_AVAILABLE:
-        print(f"[MOTOR] (simulated) {name}")
-        return
-    GPIO.output(IN1, a)
-    GPIO.output(IN2, b)
-    GPIO.output(IN3, c)
-    GPIO.output(IN4, d)
+    global motor_deadline
+    with motor_lock:
+        if not GPIO_AVAILABLE:
+            return
+        for pin, level in zip(MOTOR_PINS, (a, b, c, d)):
+            GPIO.output(pin, level)
+        motor_deadline = time.monotonic() + MOTOR_TIMEOUT
+        with state_lock:
+            robot_state["motor"] = name
 
 
 def move_forward():
@@ -179,12 +182,21 @@ def turn_right():
 
 
 def stop_motors():
-    if GPIO_AVAILABLE:
-        for pin in MOTOR_PINS:
-            GPIO.output(pin, GPIO.LOW)
-    with state_lock:
-        robot_state["motor"] = "stop"
-    print("[MOTOR] stop")
+    global motor_deadline
+    with motor_lock:
+        motor_deadline = 0.0
+        if GPIO_AVAILABLE:
+            for pin in MOTOR_PINS:
+                GPIO.output(pin, GPIO.LOW)
+        with state_lock:
+            robot_state["motor"] = "stop"
+
+
+def motor_watchdog():
+    while not stop_event.wait(0.05):
+        with motor_lock:
+            if motor_deadline and time.monotonic() >= motor_deadline:
+                stop_motors()
 
 
 # -----------------------------
@@ -426,181 +438,9 @@ def generate_frames():
 # -----------------------------
 app = Flask(__name__)
 
-HTML_PAGE = r"""
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Rover Health Dashboard</title>
-  <style>
-    :root { --bg:#0f172a; --card:#111827; --muted:#94a3b8; --text:#e5e7eb; --accent:#3b82f6; --ok:#22c55e; --warn:#f59e0b; }
-    * { box-sizing: border-box; }
-    body { margin:0; font-family: Arial, sans-serif; background:var(--bg); color:var(--text); }
-    header { padding:16px 20px; background:#020617; border-bottom:1px solid #1f2937; }
-    header h1 { margin:0; font-size:24px; }
-    header p { margin:6px 0 0; color:var(--muted); }
-    .wrap { padding:16px; max-width:1400px; margin:0 auto; }
-    .grid { display:grid; grid-template-columns: 1.2fr 1fr; gap:16px; }
-    .card { background:var(--card); border:1px solid #1f2937; border-radius:14px; padding:16px; }
-    .card h2 { margin:0 0 12px; font-size:18px; }
-    .video { width:100%; border-radius:12px; background:#000; min-height:320px; object-fit:cover; }
-    .controls { display:grid; grid-template-columns: repeat(3, 120px); gap:10px; justify-content:center; margin-top:10px; }
-    button { touch-action:none; background:var(--accent); color:white; border:none; padding:12px 14px; border-radius:10px; font-size:15px; cursor:pointer; }
-    button:hover { filter:brightness(1.1); }
-    button.secondary { background:#334155; }
-    button.warn { background:#b45309; }
-    button.good { background:#15803d; }
-    .spacer { visibility:hidden; }
-    .stats { display:grid; grid-template-columns: repeat(3, 1fr); gap:12px; }
-    .stat { background:#0b1220; border-radius:12px; padding:14px; border:1px solid #1f2937; }
-    .stat .label { color:var(--muted); font-size:13px; }
-    .stat .value { font-size:28px; margin-top:6px; font-weight:bold; }
-    .row { display:flex; gap:10px; flex-wrap:wrap; margin-top:10px; }
-    input[type=text] { flex:1; min-width:220px; padding:12px; border-radius:10px; border:1px solid #334155; background:#0b1220; color:white; }
-    .status { margin-top:10px; color:var(--muted); font-size:14px; }
-    .pill { display:inline-block; padding:4px 10px; border-radius:999px; background:#1f2937; margin-left:8px; font-size:13px; }
-    @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } .stats { grid-template-columns: 1fr; } .controls { grid-template-columns: repeat(3, 1fr); } }
-  </style>
-</head>
-<body>
-  <header>
-    <h1>Rover Health Dashboard</h1>
-    <p>Control the rover, view the camera, monitor sensors, and send instructions to the face display.</p>
-  </header>
-
-  <div class="wrap">
-    <div class="grid">
-      <div class="card">
-        <h2>Live Camera</h2>
-        <img class="video" src="{{ url_for('video_feed') }}" alt="Camera feed" />
-        <div class="status">Camera: <span id="cameraStatus" class="pill">--</span></div>
-      </div>
-
-      <div class="card">
-        <h2>Rover Controller (L298N)</h2>
-        <div class="controls">
-          <div class="spacer">.</div>
-          <button onpointerdown="this.setPointerCapture(event.pointerId); move('forward')" onpointerup="move('stop')" onpointercancel="move('stop')" onlostpointercapture="move('stop')">Forward</button>
-          <div class="spacer">.</div>
-
-          <button onpointerdown="this.setPointerCapture(event.pointerId); move('left')" onpointerup="move('stop')" onpointercancel="move('stop')" onlostpointercapture="move('stop')">Left</button>
-          <button class="warn" onclick="move('stop')">Stop</button>
-          <button onpointerdown="this.setPointerCapture(event.pointerId); move('right')" onpointerup="move('stop')" onpointercancel="move('stop')" onlostpointercapture="move('stop')">Right</button>
-
-          <div class="spacer">.</div>
-          <button onpointerdown="this.setPointerCapture(event.pointerId); move('backward')" onpointerup="move('stop')" onpointercancel="move('stop')" onlostpointercapture="move('stop')">Backward</button>
-          <div class="spacer">.</div>
-        </div>
-        <div class="status">Motor state: <span id="motorState" class="pill">stop</span> <span style="margin-left:10px;">GPIO: <span id="gpioStatus" class="pill">--</span></span></div>
-      </div>
-    </div>
-
-    <div class="grid" style="margin-top:16px;">
-      <div class="card">
-        <h2>Health Sensors</h2>
-        <div class="stats">
-          <div class="stat">
-            <div class="label">Temperature (DS18B20)</div>
-            <div class="value" id="tempValue">--</div>
-          </div>
-          <div class="stat">
-            <div class="label">Heart Rate (MAX30102, estimate)</div>
-            <div class="value" id="bpmValue">--</div>
-          </div>
-          <div class="stat">
-            <div class="label">SpO2 (MAX30102, estimate)</div>
-            <div class="value" id="spo2Value">--</div>
-          </div>
-        </div>
-        <div class="status">Finger detected: <span id="fingerState" class="pill">no</span> <span style="margin-left:10px;">Last update: <span id="lastUpdate">--</span></span></div>
-        <div class="status">MAX30102: <span id="maxStatus" class="pill">--</span></div>
-      </div>
-
-      <div class="card">
-        <h2>Face Display Controller</h2>
-        <p class="status" style="margin-top:0;">Send instructions to <code>MediAide/face.py</code> (shown on the Pi screen).</p>
-        <div class="row">
-          <button class="good" onclick="sendPrompt('Please put your finger on the oximeter.', 'happy')">Ask: Put finger on oximeter</button>
-          <button class="good" onclick="sendPrompt('Please place the temperature sensor under your arm.', 'happy')">Ask: Place temp sensor underarm</button>
-        </div>
-        <div class="row">
-          <button class="secondary" onclick="sendPrompt('Reading your heart rate and SpO2. Please hold still.', 'normal')">Reading vitals</button>
-          <button class="secondary" onclick="sendPrompt('Reading your temperature. Please hold still.', 'normal')">Reading temperature</button>
-          <button class="secondary" onclick="sendPrompt('Thank you! Checkup complete.', 'laugh')">Checkup complete</button>
-          <button class="secondary" onclick="sendPrompt('', 'normal')">Clear message</button>
-        </div>
-        <div class="row">
-          <input id="customMessage" type="text" placeholder="Type a custom message to show on the face..." />
-          <button onclick="sendCustom()">Send message</button>
-        </div>
-        <div class="status">Current face message: <span id="faceMessage" class="pill">--</span></div>
-      </div>
-    </div>
-  </div>
-
-  <script>
-    async function move(direction) {
-      try { await fetch('/move/' + direction, { method: 'POST' }); } catch (e) { console.error(e); }
-    }
-
-    async function sendPrompt(message, mood='') {
-      try {
-        await fetch('/face_message', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message, mood })
-        });
-        document.getElementById('faceMessage').textContent = message || '(cleared)';
-      } catch (e) { console.error(e); }
-    }
-
-    async function sendCustom() {
-      const msg = document.getElementById('customMessage').value.trim();
-      await sendPrompt(msg, 'happy');
-    }
-
-    function fmtNum(v, digits) {
-      if (v === null || v === undefined || v === '' || Number.isNaN(Number(v))) return null;
-      return Number(v).toFixed(digits);
-    }
-
-    async function refreshStatus() {
-      try {
-        const res = await fetch('/api/status');
-        const d = await res.json();
-
-        const temp = fmtNum(d.temp_c, 2);
-        const bpm = fmtNum(d.bpm, 0);
-        const spo2 = fmtNum(d.spo2, 1);
-
-        document.getElementById('tempValue').textContent = temp !== null ? (temp + ' °C') : '--';
-        document.getElementById('bpmValue').textContent = bpm !== null ? (bpm + ' bpm') : (d.finger_detected ? 'Calculating...' : '--');
-        document.getElementById('spo2Value').textContent = spo2 !== null ? (spo2 + ' %') : (d.finger_detected ? 'Calculating...' : '--');
-
-        document.getElementById('fingerState').textContent = d.finger_detected ? 'yes' : 'no';
-        document.getElementById('motorState').textContent = d.motor || 'stop';
-        document.getElementById('lastUpdate').textContent = d.last_sensor_time || '--';
-        document.getElementById('faceMessage').textContent = d.message || '(none)';
-        document.getElementById('cameraStatus').textContent = d.camera_status || '--';
-        document.getElementById('gpioStatus').textContent = d.gpio_available ? 'available' : 'NOT available (check RPi.GPIO / run on Pi)';
-        document.getElementById('maxStatus').textContent = d.max30102_available ? 'sensor initialized' : 'NOT detected (check I2C/wiring/address 0x57)';
-      } catch (e) {
-        console.error("Status refresh failed:", e);
-      }
-    }
-
-    setInterval(refreshStatus, 1000);
-    refreshStatus();
-  </script>
-</body>
-</html>
-"""
-
-
 @app.route("/")
 def index():
-    return render_template_string(HTML_PAGE)
+    return render_template("dashboard.html")
 
 
 @app.route("/video_feed")
@@ -625,9 +465,11 @@ def api_status():
         })
 
 
-@app.route("/move/<direction>", methods=["GET", "POST"])
+@app.route("/move/<direction>", methods=["POST"])
 def move(direction):
     direction = direction.lower()
+    if direction != "stop" and not GPIO_AVAILABLE:
+        return jsonify({"error": "GPIO unavailable"}), 503
     if direction == "forward":
         move_forward()
     elif direction == "backward":
@@ -646,8 +488,10 @@ def move(direction):
 @app.route("/face_message", methods=["POST"])
 def face_message():
     data = request.get_json(silent=True) or {}
-    message = str(data.get("message", ""))
+    message = str(data.get("message", ""))[:300]
     mood = str(data.get("mood", "")).strip().lower()
+    if mood not in ("", "happy", "normal", "laugh"):
+        return jsonify({"error": "unsupported mood"}), 400
     set_face_message(message, mood=mood)
     return jsonify({"status": "ok"})
 
@@ -666,6 +510,7 @@ def get_hr():
 
 if __name__ == "__main__":
     workers = [
+        threading.Thread(target=motor_watchdog, daemon=True, name="Motor watchdog"),
         threading.Thread(target=sensor_loop, daemon=True, name="MAX30102"),
         threading.Thread(target=temp_loop, daemon=True, name="DS18B20"),
         threading.Thread(target=face_state_writer, daemon=True, name="Face state"),
