@@ -5,17 +5,54 @@ import random
 import sys
 import time
 
+# Allow running from SSH on the Pi's display when needed:
+#   DISPLAY=:0 python MediAide/face.py
+if not os.environ.get("DISPLAY") and not os.environ.get("SDL_VIDEODRIVER"):
+    # Try common defaults for Raspberry Pi desktop / framebuffer.
+    if os.path.exists("/tmp/.X11-unix/X0"):
+        os.environ["DISPLAY"] = ":0"
+    else:
+        os.environ.setdefault("SDL_FBDEV", "/dev/fb0")
+
 import pygame
 
 pygame.init()
 
 # === Screen setup for 5" Pi touchscreen (800x480) ===
 WIDTH, HEIGHT = 800, 480
-screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.NOFRAME | pygame.FULLSCREEN)
+
+def _create_screen():
+    flags_full = pygame.NOFRAME | pygame.FULLSCREEN
+    flags_window = 0
+    # Allow override: FACE_WINDOW=1 python MediAide/face.py
+    if os.environ.get("FACE_WINDOW") == "1":
+        return pygame.display.set_mode((WIDTH, HEIGHT), flags_window)
+    try:
+        return pygame.display.set_mode((WIDTH, HEIGHT), flags_full)
+    except Exception:
+        pass
+    try:
+        return pygame.display.set_mode((WIDTH, HEIGHT), flags_window)
+    except Exception:
+        # Last resort: let SDL choose
+        return pygame.display.set_mode((WIDTH, HEIGHT))
+
+screen = _create_screen()
+pygame.display.set_caption("MediAide Face")
 clock = pygame.time.Clock()
-font_large = pygame.font.SysFont("arial", 34, bold=True)
-font_medium = pygame.font.SysFont("arial", 28, bold=True)
-font_small = pygame.font.SysFont("arial", 24)
+
+def _font(size, bold=False):
+    try:
+        f = pygame.font.SysFont("arial", size, bold=bold)
+        if f is not None:
+            return f
+    except Exception:
+        pass
+    return pygame.font.Font(None, size)
+
+font_large = _font(34, bold=True)
+font_medium = _font(28, bold=True)
+font_small = _font(24)
 
 # === Colors ===
 WHITE = (255, 255, 255)
@@ -206,6 +243,10 @@ def draw_overlay():
 
 def main():
     global blink, look_dir, mood, last_blink, last_mood, last_glance, last_state_read
+
+    print("[FACE] Starting face display...")
+    print(f"[FACE] State file: {STATE_FILE}")
+    print("[FACE] Press ESC to exit. Use FACE_WINDOW=1 for windowed mode.")
 
     running = True
     while running:
