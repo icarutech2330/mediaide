@@ -36,6 +36,8 @@ from flask import Flask, Response, jsonify, render_template_string, request
 
 # Reuse the proven sensor code (same as rpi_health_sensors.py)
 from rpi_health_sensors import (
+    FIFO_SAMPLE_RATE,
+    POLL_INTERVAL,
     HeartRateSpO2Estimator,
     MAX30102,
     find_ds18b20_device_file,
@@ -60,6 +62,7 @@ CAMERA_HEIGHT = 480
 # Shared state
 # -----------------------------
 state_lock = threading.Lock()
+stop_event = threading.Event()
 robot_state = {
     "message": "Welcome! Ready for checkup.",
     "mood": "happy",
@@ -118,12 +121,12 @@ def set_face_message(message: str, mood: str = "") -> None:
 # never blocking the sensor loop on SD-card I/O.
 def face_state_writer() -> None:
     # Small delay so the initial synchronous write in __main__ can land first.
-    time.sleep(0.5)
-    while True:
+    stop_event.wait(0.5)
+    while not stop_event.is_set():
         with state_lock:
             snapshot = dict(face_state)
         _write_face_state_snapshot(snapshot)
-        time.sleep(1.0)
+        stop_event.wait(1.0)
 
 
 # -----------------------------
@@ -197,127 +200,122 @@ max_sensor = None
 estimator = None
 
 
+def publish_vitals(finger=False, hr=None, spo2=None, *, new_data=False, available=None):
+    """Publish current estimates; never retain an old reading as a new one."""
+    with state_lock:
+        robot_state["finger_detected"] = bool(finger)
+        for key, value in (("bpm", hr), ("spo2", spo2)):
+            value = round(float(value), 1) if finger and value is not None else None
+            robot_state[key] = value
+            face_state[key] = value
+        if new_data:
+            robot_state["last_sensor_time"] = time.strftime("%H:%M:%S")
+        if available is not None:
+            robot_state["max30102_available"] = available
+
+
 def init_sensor():
     global max_sensor, estimator
+    sensor = None
     try:
         sensor = MAX30102(bus_num=1, address=0x57)
-        part_id = sensor.get_part_id()
-        print(f"[MAX30102] PART_ID: 0x{part_id:02X}")
+        print(f"[MAX30102] PART_ID: 0x{sensor.get_part_id():02X}", flush=True)
+        estimator = HeartRateSpO2Estimator(sample_rate=FIFO_SAMPLE_RATE)
         max_sensor = sensor
-        estimator = HeartRateSpO2Estimator(sample_rate=100.0)
-        with state_lock:
-            robot_state["max30102_available"] = True
-        print("[MAX30102] Initialized.")
+        publish_vitals(available=True)
+        print(f"[MAX30102] Initialized. FIFO rate: {FIFO_SAMPLE_RATE:g} Hz", flush=True)
         return True
     except Exception as e:
-        max_sensor = None
-        estimator = None
-        with state_lock:
-            robot_state["max30102_available"] = False
-        print(f"[MAX30102] Not available: {e}")
+        if sensor is not None:
+            sensor.shutdown()
+        max_sensor = estimator = None
+        publish_vitals(available=False)
+        print(f"[MAX30102] Not available: {e}", flush=True)
         return False
 
 
-init_sensor()
-
-
 def temp_loop():
-    """DS18B20 reads run in their own thread so they never stall the MAX30102."""
     global ds18b20_file
-    while True:
+    while not stop_event.is_set():
         try:
-            if ds18b20_file is None:
-                ds18b20_file = find_ds18b20_device_file()
-
+            ds18b20_file = find_ds18b20_device_file()
             t = read_ds18b20_c(ds18b20_file)
-            if t is not None:
-                with state_lock:
-                    robot_state["temp_c"] = round(float(t), 2)
-                    face_state["temp_c"] = round(float(t), 2)
             with state_lock:
-                robot_state["last_temp_time"] = time.strftime("%H:%M:%S")
+                value = round(float(t), 2) if t is not None else None
+                robot_state["temp_c"] = value
+                face_state["temp_c"] = value
+                if value is not None:
+                    robot_state["last_temp_time"] = time.strftime("%H:%M:%S")
         except Exception as e:
-            print(f"[DS18B20] Loop error: {e}")
-        time.sleep(2.0)
+            print(f"[DS18B20] Loop error: {e}", flush=True)
+        stop_event.wait(2.0)
 
 
 def sensor_loop():
-    """Only drives the MAX30102 FIFO + estimator. Must stay fast (~50 ms)."""
+    """Single owner of the MAX30102; independent of Flask and temperature."""
     global max_sensor, estimator
-    last_max_retry = 0.0
+    last_retry = float("-inf")
     last_debug = 0.0
-    consecutive_errors = 0
-
-    while True:
-        try:
+    last_data = time.monotonic()
+    last_ir = last_red = None
+    errors = 0
+    try:
+        while not stop_event.is_set():
             now = time.monotonic()
-
-            # Retry MAX30102 init if not available
-            if max_sensor is None and (now - last_max_retry > 5):
-                last_max_retry = now
-                init_sensor()
-
-            if max_sensor and estimator:
-                try:
-                    reds, irs = max_sensor.read_fifo()
-                    if reds and irs:
-                        estimator.add_samples(reds, irs)
-
-                    finger = estimator.finger_detected()
-                    hr = estimator.get_hr()
-                    spo2 = estimator.get_spo2()
-
-                    with state_lock:
-                        robot_state["finger_detected"] = bool(finger)
-                        robot_state["last_sensor_time"] = time.strftime("%H:%M:%S")
-                        if hr is not None:
-                            robot_state["bpm"] = round(float(hr), 1)
-                            face_state["bpm"] = round(float(hr), 1)
-                        if spo2 is not None:
-                            robot_state["spo2"] = round(float(spo2), 1)
-                            face_state["spo2"] = round(float(spo2), 1)
-
-                    consecutive_errors = 0
-
-                    if now - last_debug >= 1.0:
-                        ir_avg = int(sum(irs) / len(irs)) if irs else None
-                        red_avg = int(sum(reds) / len(reds)) if reds else None
-                        print(
-                            f"[MAX30102] finger={finger} ir={ir_avg} red={red_avg} "
-                            f"bpm={robot_state.get('bpm')} spo2={robot_state.get('spo2')} "
-                            f"ir_buf={len(estimator.ir_buffer)} red_buf={len(estimator.red_buffer)}"
-                        )
-                        last_debug = now
-
-                except OSError as e:
-                    consecutive_errors += 1
-                    print(f"[MAX30102] I2C read error ({consecutive_errors}): {e}")
-                    if consecutive_errors >= 5:
-                        # Only now do we give up on the sensor — and reset the buffer.
-                        try:
-                            max_sensor.shutdown()
-                        except Exception:
-                            pass
-                        max_sensor = None
-                        estimator = None
-                        consecutive_errors = 0
-                        with state_lock:
-                            robot_state["max30102_available"] = False
-                        time.sleep(0.5)
-                    else:
-                        time.sleep(0.1)
-
-            # NOTE: face_state is written by face_state_writer(), not here.
-            time.sleep(0.05)
-
-        except Exception as e:
-            print(f"[SENSOR LOOP] Error: {e}")
-            time.sleep(0.5)
-
-
-threading.Thread(target=sensor_loop, daemon=True).start()
-threading.Thread(target=temp_loop, daemon=True).start()
-threading.Thread(target=face_state_writer, daemon=True).start()
+            if max_sensor is None:
+                if now - last_retry >= 5.0:
+                    last_retry = now
+                    if init_sensor():
+                        last_data = time.monotonic()
+                        errors = 0
+                stop_event.wait(POLL_INTERVAL)
+                continue
+            try:
+                reds, irs = max_sensor.read_fifo()
+                if max_sensor.fifo_discontinuity:
+                    estimator.reset()
+                    last_ir = last_red = None
+                    publish_vitals()
+                if reds and irs:
+                    if now - last_data >= 1.0:
+                        estimator.reset()
+                    last_data = now
+                    estimator.add_samples(reds, irs)
+                    last_ir = round(sum(irs) / len(irs))
+                    last_red = round(sum(reds) / len(reds))
+                elif now - last_data >= 1.0:
+                    estimator.reset()
+                    last_ir = last_red = None
+                if now - last_data >= 2.0:
+                    raise OSError("No FIFO samples for 2 seconds")
+                finger = estimator.finger_detected()
+                hr = estimator.get_hr()
+                spo2 = estimator.get_spo2()
+                publish_vitals(finger, hr, spo2, new_data=bool(irs))
+                errors = 0
+                if now - last_debug >= 1.0:
+                    print(f"[MAX30102] finger={finger} ir={last_ir} red={last_red} "
+                          f"bpm={hr} spo2={spo2} ir_buf={len(estimator.ir_buffer)} "
+                          f"red_buf={len(estimator.red_buffer)}", flush=True)
+                    last_debug = now
+            except Exception as e:
+                errors += 1
+                estimator.reset()
+                last_ir = last_red = None
+                publish_vitals()
+                print(f"[MAX30102] Read error ({errors}): {e}", flush=True)
+                if errors >= 5:
+                    max_sensor.shutdown()
+                    max_sensor = estimator = None
+                    publish_vitals(available=False)
+                    last_retry = time.monotonic()
+                stop_event.wait(0.1)
+            stop_event.wait(POLL_INTERVAL)
+    finally:
+        if max_sensor is not None:
+            max_sensor.shutdown()
+        max_sensor = estimator = None
+        publish_vitals(available=False)
 
 
 # -----------------------------
@@ -378,7 +376,6 @@ def open_camera():
     print(f"[CAMERA] {camera_status}")
 
 
-open_camera()
 
 
 def generate_frames():
@@ -449,7 +446,7 @@ HTML_PAGE = r"""
     .card h2 { margin:0 0 12px; font-size:18px; }
     .video { width:100%; border-radius:12px; background:#000; min-height:320px; object-fit:cover; }
     .controls { display:grid; grid-template-columns: repeat(3, 120px); gap:10px; justify-content:center; margin-top:10px; }
-    button { background:var(--accent); color:white; border:none; padding:12px 14px; border-radius:10px; font-size:15px; cursor:pointer; }
+    button { touch-action:none; background:var(--accent); color:white; border:none; padding:12px 14px; border-radius:10px; font-size:15px; cursor:pointer; }
     button:hover { filter:brightness(1.1); }
     button.secondary { background:#334155; }
     button.warn { background:#b45309; }
@@ -484,15 +481,15 @@ HTML_PAGE = r"""
         <h2>Rover Controller (L298N)</h2>
         <div class="controls">
           <div class="spacer">.</div>
-          <button onmousedown="move('forward')" onmouseup="move('stop')" ontouchstart="move('forward')" ontouchend="move('stop')" onclick="move('forward')">Forward</button>
+          <button onpointerdown="this.setPointerCapture(event.pointerId); move('forward')" onpointerup="move('stop')" onpointercancel="move('stop')" onlostpointercapture="move('stop')">Forward</button>
           <div class="spacer">.</div>
 
-          <button onmousedown="move('left')" onmouseup="move('stop')" ontouchstart="move('left')" ontouchend="move('stop')" onclick="move('left')">Left</button>
+          <button onpointerdown="this.setPointerCapture(event.pointerId); move('left')" onpointerup="move('stop')" onpointercancel="move('stop')" onlostpointercapture="move('stop')">Left</button>
           <button class="warn" onclick="move('stop')">Stop</button>
-          <button onmousedown="move('right')" onmouseup="move('stop')" ontouchstart="move('right')" ontouchend="move('stop')" onclick="move('right')">Right</button>
+          <button onpointerdown="this.setPointerCapture(event.pointerId); move('right')" onpointerup="move('stop')" onpointercancel="move('stop')" onlostpointercapture="move('stop')">Right</button>
 
           <div class="spacer">.</div>
-          <button onmousedown="move('backward')" onmouseup="move('stop')" ontouchstart="move('backward')" ontouchend="move('stop')" onclick="move('backward')">Backward</button>
+          <button onpointerdown="this.setPointerCapture(event.pointerId); move('backward')" onpointerup="move('stop')" onpointercancel="move('stop')" onlostpointercapture="move('stop')">Backward</button>
           <div class="spacer">.</div>
         </div>
         <div class="status">Motor state: <span id="motorState" class="pill">stop</span> <span style="margin-left:10px;">GPIO: <span id="gpioStatus" class="pill">--</span></span></div>
@@ -508,11 +505,11 @@ HTML_PAGE = r"""
             <div class="value" id="tempValue">--</div>
           </div>
           <div class="stat">
-            <div class="label">Heart Rate (MAX30102)</div>
+            <div class="label">Heart Rate (MAX30102, estimate)</div>
             <div class="value" id="bpmValue">--</div>
           </div>
           <div class="stat">
-            <div class="label">SpO2 (MAX30102)</div>
+            <div class="label">SpO2 (MAX30102, estimate)</div>
             <div class="value" id="spo2Value">--</div>
           </div>
         </div>
@@ -589,7 +586,7 @@ HTML_PAGE = r"""
         document.getElementById('gpioStatus').textContent = d.gpio_available ? 'available' : 'NOT available (check RPi.GPIO / run on Pi)';
         document.getElementById('maxStatus').textContent = d.max30102_available ? 'sensor initialized' : 'NOT detected (check I2C/wiring/address 0x57)';
       } catch (e) {
-        // ignore transient errors
+        console.error("Status refresh failed:", e);
       }
     }
 
@@ -624,7 +621,7 @@ def api_status():
             "last_sensor_time": robot_state.get("last_sensor_time"),
             "camera_status": robot_state.get("camera_status", camera_status),
             "gpio_available": bool(GPIO_AVAILABLE),
-            "max30102_available": bool(max_sensor is not None),
+            "max30102_available": robot_state["max30102_available"],
         })
 
 
@@ -668,23 +665,26 @@ def get_hr():
 
 
 if __name__ == "__main__":
+    workers = [
+        threading.Thread(target=sensor_loop, daemon=True, name="MAX30102"),
+        threading.Thread(target=temp_loop, daemon=True, name="DS18B20"),
+        threading.Thread(target=face_state_writer, daemon=True, name="Face state"),
+    ]
     try:
-        # One synchronous write so face.py sees fresh state before Flask starts.
-        with state_lock:
-            robot_state["camera_status"] = camera_status
         write_face_state()
-
-        print("[INFO] Starting dashboard on http://0.0.0.0:5000")
-        app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+        for worker in workers:
+            worker.start()
+        open_camera()
+        print("[INFO] Starting dashboard on http://0.0.0.0:5000", flush=True)
+        app.run(host="0.0.0.0", port=5000, debug=False, threaded=True, use_reloader=False)
     except KeyboardInterrupt:
         print("\n[INFO] Shutting down...")
     finally:
+        stop_event.set()
         stop_motors()
-        try:
-            if max_sensor:
-                max_sensor.shutdown()
-        except Exception:
-            pass
+        for worker in workers:
+            if worker.ident is not None:
+                worker.join(timeout=3.0)
         try:
             if camera:
                 camera.release()
@@ -695,9 +695,5 @@ if __name__ == "__main__":
                 GPIO.cleanup()
         except Exception:
             pass
-        # Final face_state flush (best-effort).
-        try:
-            write_face_state()
-        except Exception:
-            pass
+        write_face_state()
         print("[INFO] Clean exit.")

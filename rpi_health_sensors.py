@@ -50,6 +50,8 @@ from __future__ import annotations
 import glob
 import sys
 import time
+import threading
+from statistics import median
 from collections import deque
 from typing import Optional
 
@@ -95,6 +97,11 @@ def read_ds18b20_c(device_file: Optional[str] = None) -> Optional[float]:
 # MAX30102 (Heart rate / SpO2)
 # -----------------------------
 MAX30102_ADDR = 0x57
+FIFO_SAMPLE_RATE = 25.0  # 100 Hz / 4-sample averaging
+POLL_INTERVAL = 0.01
+FINGER_THRESHOLD = 5000
+MIN_IR_SPAN = 200
+MIN_RED_SPAN = 30
 
 # Registers
 REG_INTR_STATUS_1 = 0x00
@@ -122,8 +129,13 @@ class MAX30102:
 
         self.address = address
         self.bus = SMBus(bus_num)
-        self._reset()
-        self._setup()
+        self.fifo_discontinuity = False
+        try:
+            self._reset()
+            self._setup()
+        except Exception:
+            self.bus.close()
+            raise
 
     def _write(self, reg: int, value: int) -> None:
         self.bus.write_byte_data(self.address, reg, value & 0xFF)
@@ -133,58 +145,52 @@ class MAX30102:
 
     def _reset(self) -> None:
         self._write(REG_MODE_CONFIG, 0x40)  # Reset bit
-        # Wait for reset to clear
         for _ in range(50):
-            try:
-                mode = self._read(REG_MODE_CONFIG)
-            except Exception:
-                mode = 0
-            if (mode & 0x40) == 0:
-                break
+            if not (self._read(REG_MODE_CONFIG) & 0x40):
+                return
             time.sleep(0.01)
+        raise OSError("MAX30102 reset timed out")
+
+    def _clear_fifo(self) -> None:
+        self._write(REG_FIFO_WR_PTR, 0)
+        self._write(REG_OVF_COUNTER, 0)
+        self._write(REG_FIFO_RD_PTR, 0)
 
     def _setup(self) -> None:
-        # Interrupts: new sample ready
         self._write(REG_INTR_ENABLE_1, 0xC0)
         self._write(REG_INTR_ENABLE_2, 0x00)
-
-        # Clear pointers
-        self._write(REG_FIFO_WR_PTR, 0x00)
-        self._write(REG_OVF_COUNTER, 0x00)
-        self._write(REG_FIFO_RD_PTR, 0x00)
-
-        # FIFO config: sample avg = 4, FIFO rollover enabled, almost full = 15
-        # 010 (avg4) | 1 (rollover) | 01111 (almost full) = 0x4F
-        self._write(REG_FIFO_CONFIG, 0x4F)
-
-        # Mode config: SpO2 mode (Red + IR)
-        self._write(REG_MODE_CONFIG, 0x03)
-
-        # SPO2 config: ADC range 4096nA (01), sample rate 100Hz (011), pulse width 411us (11)
-        # 01 011 11 = 0x27
+        self._clear_fifo()
+        # Average 4 samples; rollover enabled; almost-full threshold 15.
+        self._write(REG_FIFO_CONFIG, 0x5F)
+        # ADC range 4096 nA; 100 Hz; 411 us; 18-bit resolution.
         self._write(REG_SPO2_CONFIG, 0x27)
-
-        # LED pulse amplitudes (tune if signal is too weak/strong)
-        self._write(REG_LED1_PA, 0x24)  # Red
-        self._write(REG_LED2_PA, 0x24)  # IR
-        self._write(REG_PILOT_PA, 0x7F)
+        # Keep the LED currents from the original working program.
+        self._write(REG_LED1_PA, 0x24)
+        self._write(REG_LED2_PA, 0x24)
+        self._write(REG_MODE_CONFIG, 0x03)
 
     def get_part_id(self) -> int:
         return self._read(REG_PART_ID)
 
     def read_fifo(self) -> tuple[list[int], list[int]]:
         """Read available samples from FIFO. Returns (red_list, ir_list)."""
-        # Clear interrupt status
-        try:
-            self._read(REG_INTR_STATUS_1)
-            self._read(REG_INTR_STATUS_2)
-        except Exception:
-            pass
-
-        wr_ptr = self._read(REG_FIFO_WR_PTR)
-        rd_ptr = self._read(REG_FIFO_RD_PTR)
+        self.fifo_discontinuity = False
+        status = self._read(REG_INTR_STATUS_1)
+        self._read(REG_INTR_STATUS_2)
+        wr_ptr = self._read(REG_FIFO_WR_PTR) & 0x1F
+        rd_ptr = self._read(REG_FIFO_RD_PTR) & 0x1F
+        overflow = self._read(REG_OVF_COUNTER) & 0x1F
+        # Do not estimate pulse intervals across a gap in the data.
+        # A full FIFO can also have equal read/write pointers.
+        if overflow or (wr_ptr == rd_ptr and status & 0x80):
+            self._write(REG_MODE_CONFIG, 0x83)  # pause conversions
+            self._clear_fifo()
+            self._write(REG_MODE_CONFIG, 0x03)
+            self.fifo_discontinuity = True
+            print(f"[MAX30102] FIFO gap (overflow={overflow}); restarting buffer", flush=True)
+            return [], []
         num_samples = (wr_ptr - rd_ptr) & 0x1F
-        if num_samples == 0:
+        if not num_samples:
             return [], []
 
         red_samples: list[int] = []
@@ -214,107 +220,88 @@ class MAX30102:
 
 
 class HeartRateSpO2Estimator:
-    """
-    Basic HR/SpO2 estimator from MAX30102 IR/Red samples.
+    """Experimental estimates only; not calibrated for clinical use."""
 
-    This is a simple educational estimator, not medical-grade.
-    """
+    def __init__(self, sample_rate: float = FIFO_SAMPLE_RATE):
+        self.sample_rate = float(sample_rate)
+        self.reset()
 
-    def __init__(self, sample_rate: float = 100.0):
-        self.sample_rate = sample_rate
-        self.ir_buffer: deque[int] = deque(maxlen=400)   # ~4 seconds
-        self.red_buffer: deque[int] = deque(maxlen=400)
-        self.last_beat_time: Optional[float] = None
-        self.beat_intervals: deque[float] = deque(maxlen=8)
+    def reset(self) -> None:
+        size = max(100, round(8 * self.sample_rate))
+        self.ir_buffer: deque[int] = deque(maxlen=size)
+        self.red_buffer: deque[int] = deque(maxlen=size)
+        self.smooth: deque[float] = deque(maxlen=max(3, round(2 * self.sample_rate)))
+        self.beat_intervals: deque[float] = deque(maxlen=5)
+        self.sample_index = 0
+        self.last_peak_index: Optional[int] = None
+        self.last_sample_at: Optional[float] = None
 
     def add_samples(self, reds: list[int], irs: list[int]) -> None:
-        now = time.monotonic()
+        # Every FIFO sample is evaluated, independent of batch size.
         for red, ir in zip(reds, irs):
+            if ir < FINGER_THRESHOLD:
+                self.reset()
+                continue
             self.red_buffer.append(red)
             self.ir_buffer.append(ir)
-
-        # Simple beat detection on IR signal using local threshold crossing.
-        if len(self.ir_buffer) < 50:
-            return
-
-        ir = list(self.ir_buffer)
-        # Use a moving baseline (mean of recent window)
-        window = ir[-50:]
-        baseline = sum(window) / len(window)
-        # Dynamic threshold: a fraction above baseline
-        # Also require finger present (IR signal strong enough)
-        if baseline < 5000:
-            # Likely no finger on sensor
-            return
-
-        # Detect a rising crossing above threshold in the latest samples.
-        # Threshold: baseline + small margin based on signal swing.
-        span = max(window) - min(window)
-        if span < 200:
-            return
-        threshold = baseline + span * 0.35
-
-        # Check last 3 points for an upward crossing
-        if len(ir) >= 3:
-            a, b, c = ir[-3], ir[-2], ir[-1]
-            crossed = a < threshold <= b and b >= c  # local peak-ish crossing
-            if crossed:
-                if self.last_beat_time is None or (now - self.last_beat_time) > 0.3:
-                    if self.last_beat_time is not None:
-                        interval = now - self.last_beat_time
-                        if 0.3 <= interval <= 2.0:  # 30-200 bpm range
-                            self.beat_intervals.append(interval)
-                    self.last_beat_time = now
-
-    def get_hr(self) -> Optional[float]:
-        if len(self.beat_intervals) < 2:
-            return None
-        avg_interval = sum(self.beat_intervals) / len(self.beat_intervals)
-        if avg_interval <= 0:
-            return None
-        bpm = 60.0 / avg_interval
-        if 30 <= bpm <= 220:
-            return bpm
-        return None
-
-    def get_spo2(self) -> Optional[float]:
-        """
-        Very rough SpO2 estimate from ratio of ratios (AC/DC of red and IR).
-        This is approximate and should NOT be used for medical decisions.
-        """
-        if len(self.ir_buffer) < 100 or len(self.red_buffer) < 100:
-            return None
-
-        ir = list(self.ir_buffer)[-100:]
-        red = list(self.red_buffer)[-100:]
-
-        ir_dc = sum(ir) / len(ir)
-        red_dc = sum(red) / len(red)
-        if ir_dc <= 0 or red_dc <= 0:
-            return None
-
-        # No finger detected
-        if ir_dc < 5000:
-            return None
-
-        ir_ac = max(ir) - min(ir)
-        red_ac = max(red) - min(red)
-        if ir_ac <= 0:
-            return None
-
-        # Ratio of ratios
-        r = (red_ac / red_dc) / (ir_ac / ir_dc)
-        # Common empirical approximation
-        spo2 = 110.0 - 25.0 * r
-        # Clamp to plausible range
-        spo2 = max(70.0, min(100.0, spo2))
-        return spo2
+            self.sample_index += 1
+            self.last_sample_at = time.monotonic()
+            recent = list(self.ir_buffer)[-3:]
+            self.smooth.append(sum(recent) / len(recent))
+            if len(self.smooth) < max(3, round(2 * self.sample_rate)):
+                continue
+            low, high = min(self.smooth), max(self.smooth)
+            if high - low < MIN_IR_SPAN:
+                continue
+            a, b, c = list(self.smooth)[-3:]
+            threshold = low + 0.60 * (high - low)
+            # Local maximum, not a simultaneous threshold crossing and peak.
+            if not (a < b and b >= c and b >= threshold):
+                continue
+            peak_index = self.sample_index - 1
+            if self.last_peak_index is not None:
+                interval = (peak_index - self.last_peak_index) / self.sample_rate
+                if interval < 0.30:
+                    continue  # ignore closely spaced noise peaks
+                if interval <= 2.0:
+                    self.beat_intervals.append(interval)
+                else:
+                    self.beat_intervals.clear()
+            self.last_peak_index = peak_index
 
     def finger_detected(self) -> bool:
-        if len(self.ir_buffer) < 10:
-            return False
-        ir_recent = list(self.ir_buffer)[-10:]
-        return (sum(ir_recent) / len(ir_recent)) > 5000
+        return (len(self.ir_buffer) >= 10 and self.last_sample_at is not None
+                and time.monotonic() - self.last_sample_at < 1.0)
+
+    def get_hr(self) -> Optional[float]:
+        if not self.finger_detected() or self.last_peak_index is None:
+            return None
+        if (self.sample_index - self.last_peak_index) / self.sample_rate > 2.5:
+            self.beat_intervals.clear()
+            return None
+        if len(self.beat_intervals) < 2:
+            return None
+        bpm = 60.0 / median(self.beat_intervals)
+        return bpm if 30 <= bpm <= 200 else None
+
+    def get_spo2(self) -> Optional[float]:
+        # Preserve the original empirical ratio-of-ratios formula.
+        # A minimum four-second window is required; reject weak or clipped signals.
+        n = round(4 * self.sample_rate)
+        if not self.finger_detected() or len(self.ir_buffer) < n:
+            return None
+        ir = list(self.ir_buffer)[-n:]
+        red = list(self.red_buffer)[-n:]
+        ir_dc, red_dc = sum(ir) / n, sum(red) / n
+        ir_ac, red_ac = max(ir) - min(ir), max(red) - min(red)
+        if (ir_dc < FINGER_THRESHOLD or red_dc <= 0
+                or ir_ac < MIN_IR_SPAN or red_ac < MIN_RED_SPAN
+                or max(ir) >= 0x3FFFF or max(red) >= 0x3FFFF):
+            return None
+        ratio = (red_ac / red_dc) / (ir_ac / ir_dc)
+        value = 110.0 - 25.0 * ratio
+        # Do not manufacture a lower bound of 70% for an invalid estimate.
+        return min(100.0, value) if 0 <= value else None
 
 
 # -----------------------------
@@ -380,7 +367,7 @@ def main() -> int:
         )
 
     max_sensor = init_max30102()
-    estimator = HeartRateSpO2Estimator(sample_rate=100.0) if max_sensor else None
+    estimator = HeartRateSpO2Estimator(sample_rate=FIFO_SAMPLE_RATE) if max_sensor else None
     if max_sensor:
         print("[MAX30102] Initialized on I2C (address 0x57).")
         print("[MAX30102] Place your finger gently on the sensor for stable readings.")
@@ -388,48 +375,61 @@ def main() -> int:
         print("[MAX30102] Not available. Continuing with temperature readings only.")
 
     print()
-    last_temp_read = 0.0
     temp_c: Optional[float] = None
-    last_print = 0.0
+    stop_event = threading.Event()
 
+    def temperature_worker():
+        nonlocal temp_c, ds18b20_file
+        while not stop_event.is_set():
+            ds18b20_file = find_ds18b20_device_file()
+            temp_c = read_ds18b20_c(ds18b20_file)
+            stop_event.wait(2.0)
+
+    worker = threading.Thread(target=temperature_worker, daemon=True)
+    worker.start()
+    last_print = 0.0
+    last_data = time.monotonic()
+    ir_val = red_val = None
     try:
         while True:
             now = time.monotonic()
-
-            # DS18B20 conversion can be slow; read every 2 seconds.
-            if now - last_temp_read >= 2.0:
-                temp_c = read_ds18b20_c(ds18b20_file)
-                last_temp_read = now
-
             hr = spo2 = None
-            ir_val = red_val = None
             finger = False
-
             if max_sensor and estimator:
                 try:
                     reds, irs = max_sensor.read_fifo()
+                    if max_sensor.fifo_discontinuity:
+                        estimator.reset()
+                        ir_val = red_val = None
                     if reds and irs:
+                        if now - last_data >= 1.0:
+                            estimator.reset()
+                        last_data = now
                         estimator.add_samples(reds, irs)
-                        ir_val = int(sum(irs) / len(irs))
-                        red_val = int(sum(reds) / len(reds))
+                        ir_val = round(sum(irs) / len(irs))
+                        red_val = round(sum(reds) / len(reds))
+                    elif now - last_data >= 1.0:
+                        estimator.reset()
+                        ir_val = red_val = None
                     finger = estimator.finger_detected()
                     hr = estimator.get_hr()
                     spo2 = estimator.get_spo2()
                 except OSError as exc:
+                    estimator.reset()
+                    ir_val = red_val = None
                     print(f"[MAX30102] I2C read error: {exc}", file=sys.stderr)
-                    time.sleep(0.2)
-
-            # Print once per second
+                    time.sleep(0.1)
             if now - last_print >= 1.0:
                 timestamp = time.strftime("%H:%M:%S")
-                print(f"[{timestamp}] {format_reading(temp_c, hr, spo2, ir_val, red_val, finger)}")
+                print(f"[{timestamp}] {format_reading(temp_c, hr, spo2, ir_val, red_val, finger)}", flush=True)
                 last_print = now
-
-            time.sleep(0.05)
+            stop_event.wait(POLL_INTERVAL)
 
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:
+        stop_event.set()
+        worker.join(timeout=2.0)
         if max_sensor:
             max_sensor.shutdown()
         print("Done.")
