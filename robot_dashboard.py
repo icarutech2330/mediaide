@@ -376,9 +376,23 @@ except Exception as e:
 def sensor_loop():
     global max_sensor, estimator, ds18b20_file
     last_temp = 0.0
+    last_max_retry = 0.0
     while True:
         try:
             now = time.monotonic()
+
+            # Retry MAX30102 init if not available
+            if max_sensor is None and (now - last_max_retry > 5):
+                last_max_retry = now
+                try:
+                    max_sensor = MAX30102()
+                    estimator = HeartRateSpO2Estimator()
+                    print("[MAX30102] Initialized.")
+                except Exception as e:
+                    max_sensor = None
+                    estimator = None
+                    print(f"[MAX30102] Retry failed: {e}")
+
             # Temperature every 2s
             if now - last_temp >= 2.0:
                 temp_c = read_ds18b20_c(ds18b20_file)
@@ -406,10 +420,6 @@ def sensor_loop():
                     if spo2 is not None:
                         robot_state["spo2"] = round(spo2, 1)
                         face_state["spo2"] = round(spo2, 1)
-                    # If no finger, keep last values but mark status
-                    if not finger:
-                        # don't wipe values immediately; just expose finger state
-                        pass
 
             # Persist face state for face.py
             with state_lock:
@@ -417,7 +427,15 @@ def sensor_loop():
 
         except Exception as e:
             print(f"[SENSOR LOOP] Error: {e}")
-            time.sleep(0.5)
+            # If I2C bus died, force re-init next loop
+            if max_sensor is not None:
+                try:
+                    max_sensor.shutdown()
+                except Exception:
+                    pass
+            max_sensor = None
+            estimator = None
+            time.sleep(1)
 
         time.sleep(0.05)
 
@@ -615,6 +633,7 @@ HTML_PAGE = r"""
           </div>
         </div>
         <div class="status">Finger detected: <span id="fingerState" class="pill">no</span> <span style="margin-left:10px;">Last update: <span id="lastUpdate">--</span></span></div>
+        <div class="status">MAX30102: <span id="maxStatus" class="pill">--</span></div>
       </div>
 
       <div class="card">
@@ -675,6 +694,7 @@ HTML_PAGE = r"""
         document.getElementById('faceMessage').textContent = d.message || '(none)';
         document.getElementById('cameraStatus').textContent = d.camera_status || '--';
         document.getElementById('gpioStatus').textContent = d.gpio_available ? 'available' : 'NOT available (check RPi.GPIO / run on Pi)';
+        document.getElementById('maxStatus').textContent = d.max30102_available ? 'sensor initialized' : 'NOT detected (check I2C/wiring/address 0x57)';
       } catch (e) {
         // ignore transient errors
       }
