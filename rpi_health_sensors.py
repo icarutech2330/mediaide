@@ -232,6 +232,8 @@ class HeartRateSpO2Estimator:
         self.red_buffer: deque[int] = deque(maxlen=size)
         self.smooth: deque[float] = deque(maxlen=max(3, round(2 * self.sample_rate)))
         self.beat_intervals: deque[float] = deque(maxlen=5)
+        self.hr_smooth: deque[float] = deque(maxlen=8)
+        self.spo2_smooth: deque[float] = deque(maxlen=8)
         self.sample_index = 0
         self.last_peak_index: Optional[int] = None
         self.last_sample_at: Optional[float] = None
@@ -278,11 +280,15 @@ class HeartRateSpO2Estimator:
             return None
         if (self.sample_index - self.last_peak_index) / self.sample_rate > 2.5:
             self.beat_intervals.clear()
+            self.hr_smooth.clear()
             return None
         if len(self.beat_intervals) < 2:
             return None
         bpm = 60.0 / median(self.beat_intervals)
-        return bpm if 30 <= bpm <= 200 else None
+        if 30 <= bpm <= 200:
+            self.hr_smooth.append(bpm)
+            return sum(self.hr_smooth) / len(self.hr_smooth)
+        return None
 
     def get_spo2(self) -> Optional[float]:
         # Preserve the original empirical ratio-of-ratios formula.
@@ -301,7 +307,14 @@ class HeartRateSpO2Estimator:
         ratio = (red_ac / red_dc) / (ir_ac / ir_dc)
         value = 110.0 - 25.0 * ratio
         # Do not manufacture a lower bound of 70% for an invalid estimate.
-        return min(100.0, value) if 0 <= value else None
+        if value < 0:
+            return None
+        value = min(100.0, value)
+        # Smooth to reduce jitter; keep only realistic readings.
+        if 85.0 <= value <= 100.0:
+            self.spo2_smooth.append(value)
+            return sum(self.spo2_smooth) / len(self.spo2_smooth)
+        return None
 
 
 # -----------------------------
