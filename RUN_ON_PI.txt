@@ -1,0 +1,70 @@
+Raspberry Pi Run Instructions (MediAide / mediaide)
+===================================================
+
+Repository: https://github.com/icarutech2330/mediaide
+
+1) Open the project folder
+--------------------------
+cd ~/Desktop/mediaide
+
+(If your folder name is different, use that folder name instead.)
+
+
+2) Pull latest code from GitHub
+-------------------------------
+cd ~/Desktop/mediaide
+git pull
+
+
+3) First-time setup (only once)
+-------------------------------
+cd ~/Desktop/mediaide
+sudo apt update
+sudo apt install -y python3-full python3-venv python3-opencv i2c-tools python3-smbus
+
+python3 -m venv venv
+source venv/bin/activate
+pip install --upgrade pip
+pip install flask smbus2 opencv-python
+
+Notes:
+- Enable I2C and 1-Wire first: sudo raspi-config (Interface Options) then reboot.
+- Check MAX30102: i2cdetect -y 1  (should show 57)
+- Check DS18B20: ls /sys/bus/w1/devices/ (should show 28-xxxx)
+- DS18B20 needs a 4.7k ohm pull-up resistor between DATA and 3.3V.
+
+
+4) Run the web dashboard (rover + camera + sensors)
+----------------------------------------------------
+Terminal 1:
+cd ~/Desktop/mediaide
+source venv/bin/activate
+python robot_dashboard.py
+
+Then open in a browser on the same network:
+http://<raspberry-pi-ip>:5000
+
+
+5) Run the face display (shows messages + sensor values)
+--------------------------------------------------------
+Terminal 2:
+cd ~/Desktop/mediaide
+source venv/bin/activate
+python MediAide/face.py
+
+The web dashboard buttons can send messages to the face display, such as:
+- "Please put your finger on the oximeter."
+- "Please place the temperature sensor under your arm."
+
+
+6) Stop programs
+----------------
+Press Ctrl+C in each terminal.
+
+
+Quick update + run (after first setup)
+---------------------------------------
+cd ~/Desktop/mediaide
+git pull
+source venv/bin/activate
+python robot_dashboard.py
