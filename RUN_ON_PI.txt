@@ -20,18 +20,29 @@ git pull
 -------------------------------
 cd ~/Desktop/mediaide
 sudo apt update
-sudo apt install -y python3-full python3-venv python3-opencv i2c-tools python3-smbus
+sudo apt install -y python3-full python3-venv python3-opencv python3-rpi.gpio i2c-tools python3-smbus v4l-utils
 
-python3 -m venv venv
+# Use --system-site-packages so the venv can see apt-installed RPi.GPIO/OpenCV
+python3 -m venv --system-site-packages venv
 source venv/bin/activate
 pip install --upgrade pip
-pip install flask smbus2 opencv-python
+pip install flask smbus2
+
+(If you already created a venv without --system-site-packages, recreate it:)
+  cd ~/Desktop/mediaide
+  rm -rf venv
+  python3 -m venv --system-site-packages venv
+  source venv/bin/activate
+  pip install --upgrade pip
+  pip install flask smbus2
 
 Notes:
 - Enable I2C and 1-Wire first: sudo raspi-config (Interface Options) then reboot.
 - Check MAX30102: i2cdetect -y 1  (should show 57)
 - Check DS18B20: ls /sys/bus/w1/devices/ (should show 28-xxxx)
 - DS18B20 needs a 4.7k ohm pull-up resistor between DATA and 3.3V.
+- If camera doesn't show, check: ls /dev/video*  and  v4l2-ctl --list-devices
+- If rover doesn't move, make sure RPi.GPIO is available (see GPIO status on the web page).
 
 
 4) Run the web dashboard (rover + camera + sensors)

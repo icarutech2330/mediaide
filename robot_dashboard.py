@@ -429,33 +429,77 @@ threading.Thread(target=sensor_loop, daemon=True).start()
 # -----------------------------
 cv2 = None
 camera = None
-try:
-    import cv2 as _cv2  # type: ignore
+camera_status = "not initialized"
 
-    cv2 = _cv2
-    camera = cv2.VideoCapture(CAMERA_INDEX)
-    camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-    if not camera.isOpened():
-        print("[CAMERA] Could not open USB camera.")
-        camera = None
-    else:
-        print("[CAMERA] USB camera opened.")
-except Exception as e:
-    print(f"[CAMERA] OpenCV/camera not available: {e}")
+def open_camera():
+    global cv2, camera, camera_status
+    try:
+        import cv2 as _cv2  # type: ignore
+        cv2 = _cv2
+    except Exception as e:
+        camera_status = f"OpenCV not available: {e}"
+        print(f"[CAMERA] {camera_status}")
+        return
+
+    # Try configured index first, then common alternatives.
+    for idx in [CAMERA_INDEX, 0, 1, 2]:
+        try:
+            cam = cv2.VideoCapture(idx)
+            cam.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+            cam.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+            time.sleep(0.2)
+            if cam.isOpened():
+                ok, _frame = cam.read()
+                if ok:
+                    camera = cam
+                    camera_status = f"opened (index {idx})"
+                    print(f"[CAMERA] USB camera opened at index {idx}.")
+                    return
+            cam.release()
+        except Exception:
+            pass
+
+    camera = None
+    camera_status = "no camera found (check /dev/video* and close other camera apps)"
+    print(f"[CAMERA] {camera_status}")
+
+
+open_camera()
 
 
 def generate_frames():
+    global camera, camera_status
+    last_retry = 0.0
     while True:
         if camera is None or cv2 is None:
-            # Placeholder frame
-            time.sleep(0.2)
-            msg = b"Camera not available"
-            yield (b"--frame\r\nContent-Type: text/plain\r\n\r\n" + msg + b"\r\n")
+            # Try reopening periodically and show a placeholder frame if cv2 is available.
+            now = time.time()
+            if now - last_retry > 3:
+                last_retry = now
+                open_camera()
+            if cv2 is not None:
+                import numpy as np  # type: ignore
+
+                frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                msg = f"Camera: {camera_status}"
+                cv2.putText(frame, "No camera feed", (40, 220), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 2)
+                cv2.putText(frame, msg[:60], (40, 270), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (180, 180, 180), 2)
+                cv2.putText(frame, "Check USB webcam /dev/video0", (40, 320), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (180, 180, 180), 2)
+                ok, buffer = cv2.imencode(".jpg", frame)
+                if ok:
+                    yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + buffer.tobytes() + b"\r\n")
+            time.sleep(1)
             continue
+
         success, frame = camera.read()
         if not success:
-            time.sleep(0.05)
+            time.sleep(0.1)
+            try:
+                camera.release()
+            except Exception:
+                pass
+            camera = None
+            camera_status = "camera read failed; retrying..."
             continue
         frame = cv2.flip(frame, 1)
         ok, buffer = cv2.imencode(".jpg", frame)
@@ -517,7 +561,7 @@ HTML_PAGE = r"""
       <div class="card">
         <h2>Live Camera</h2>
         <img class="video" src="{{ url_for('video_feed') }}" alt="Camera feed" />
-        <div class="status">Camera source: USB webcam (index 0)</div>
+        <div class="status">Camera: <span id="cameraStatus" class="pill">--</span></div>
       </div>
 
       <div class="card">
@@ -535,7 +579,7 @@ HTML_PAGE = r"""
           <button onmousedown="move('backward')" onmouseup="move('stop')" ontouchstart="move('backward')" ontouchend="move('stop')" onclick="move('backward')">Backward</button>
           <div class="spacer">.</div>
         </div>
-        <div class="status">Motor state: <span id="motorState" class="pill">stop</span></div>
+        <div class="status">Motor state: <span id="motorState" class="pill">stop</span> <span style="margin-left:10px;">GPIO: <span id="gpioStatus" class="pill">--</span></span></div>
         <div class="status">Tip: on desktop you can also click a direction; use Stop to halt.</div>
       </div>
     </div>
@@ -616,6 +660,8 @@ HTML_PAGE = r"""
         document.getElementById('motorState').textContent = d.motor || 'stop';
         document.getElementById('lastUpdate').textContent = d.last_sensor_time || '--';
         document.getElementById('faceMessage').textContent = d.message || '(none)';
+        document.getElementById('cameraStatus').textContent = d.camera_status || '--';
+        document.getElementById('gpioStatus').textContent = d.gpio_available ? 'available' : 'NOT available (check RPi.GPIO / run on Pi)';
       } catch (e) {
         // ignore transient errors
       }
@@ -650,6 +696,9 @@ def api_status():
             "motor": robot_state.get("motor", "stop"),
             "message": robot_state.get("message", ""),
             "last_sensor_time": robot_state.get("last_sensor_time"),
+            "camera_status": camera_status,
+            "gpio_available": GPIO_AVAILABLE,
+            "max30102_available": max_sensor is not None,
         })
 
 
