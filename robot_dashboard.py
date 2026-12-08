@@ -132,19 +132,20 @@ def _set_motor(a, b, c, d, name: str) -> None:
 
 
 def move_forward():
-    _set_motor(GPIO.HIGH, GPIO.LOW, GPIO.HIGH, GPIO.LOW, "forward") if GPIO_AVAILABLE else _set_motor(1, 0, 1, 0, "forward")
+    # Remapped to match user's observed wiring/motor orientation
+    _set_motor(GPIO.HIGH, GPIO.LOW, GPIO.LOW, GPIO.HIGH, "forward") if GPIO_AVAILABLE else _set_motor(1, 0, 0, 1, "forward")
 
 
 def move_backward():
-    _set_motor(GPIO.LOW, GPIO.HIGH, GPIO.LOW, GPIO.HIGH, "backward") if GPIO_AVAILABLE else _set_motor(0, 1, 0, 1, "backward")
+    _set_motor(GPIO.LOW, GPIO.HIGH, GPIO.HIGH, GPIO.LOW, "backward") if GPIO_AVAILABLE else _set_motor(0, 1, 1, 0, "backward")
 
 
 def turn_left():
-    _set_motor(GPIO.LOW, GPIO.HIGH, GPIO.HIGH, GPIO.LOW, "left") if GPIO_AVAILABLE else _set_motor(0, 1, 1, 0, "left")
+    _set_motor(GPIO.HIGH, GPIO.LOW, GPIO.HIGH, GPIO.LOW, "left") if GPIO_AVAILABLE else _set_motor(1, 0, 1, 0, "left")
 
 
 def turn_right():
-    _set_motor(GPIO.HIGH, GPIO.LOW, GPIO.LOW, GPIO.HIGH, "right") if GPIO_AVAILABLE else _set_motor(1, 0, 0, 1, "right")
+    _set_motor(GPIO.LOW, GPIO.HIGH, GPIO.LOW, GPIO.HIGH, "right") if GPIO_AVAILABLE else _set_motor(0, 1, 0, 1, "right")
 
 
 def stop_motors():
