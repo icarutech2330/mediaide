@@ -415,15 +415,26 @@ def sensor_loop():
                 with state_lock:
                     robot_state["finger_detected"] = finger
                     if hr is not None:
-                        robot_state["bpm"] = round(hr, 1)
-                        face_state["bpm"] = round(hr, 1)
+                        robot_state["bpm"] = round(float(hr), 1)
+                        face_state["bpm"] = round(float(hr), 1)
                     if spo2 is not None:
-                        robot_state["spo2"] = round(spo2, 1)
-                        face_state["spo2"] = round(spo2, 1)
+                        robot_state["spo2"] = round(float(spo2), 1)
+                        face_state["spo2"] = round(float(spo2), 1)
+                    robot_state["last_sensor_time"] = time.strftime("%H:%M:%S")
 
-            # Persist face state for face.py
-            with state_lock:
-                write_face_state()
+                # Debug output once per second
+                if int(now) != int(getattr(sensor_loop, "_last_debug", 0)):
+                    sensor_loop._last_debug = now
+                    ir_avg = int(sum(irs) / len(irs)) if irs else None
+                    red_avg = int(sum(reds) / len(reds)) if reds else None
+                    print(f"[MAX30102] finger={finger} ir={ir_avg} red={red_avg} bpm={robot_state.get('bpm')} spo2={robot_state.get('spo2')}")
+
+            # Persist face state for face.py (non-fatal if it fails)
+            try:
+                with state_lock:
+                    write_face_state()
+            except Exception as e:
+                print(f"[FACE STATE] Write error: {e}")
 
         except Exception as e:
             print(f"[SENSOR LOOP] Error: {e}")
@@ -766,9 +777,7 @@ def face_message():
 def get_temp():
     with state_lock:
         temp_c = robot_state.get("temp_c")
-    if temp_c is None:
-        return jsonify({"temperature": "N/A"})
-    return jsonify({"temperature": f"{temp_c:.2f} C"})
+    return jsonify({"temperature": temp_c})
 
 
 @app.route("/get_hr")
@@ -776,7 +785,7 @@ def get_hr():
     with state_lock:
         bpm = robot_state.get("bpm")
         spo2 = robot_state.get("spo2")
-    return jsonify({"bpm": bpm if bpm is not None else "N/A", "spo2": spo2 if spo2 is not None else "N/A"})
+    return jsonify({"bpm": bpm, "spo2": spo2})
 
 
 if __name__ == "__main__":
