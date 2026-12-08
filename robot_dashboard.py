@@ -551,8 +551,8 @@ HTML_PAGE = r"""
         const spo2 = fmtNum(d.spo2, 1);
 
         document.getElementById('tempValue').textContent = temp !== null ? (temp + ' °C') : '--';
-        document.getElementById('bpmValue').textContent = bpm !== null ? (bpm + ' bpm') : '--';
-        document.getElementById('spo2Value').textContent = spo2 !== null ? (spo2 + ' %') : '--';
+        document.getElementById('bpmValue').textContent = bpm !== null ? (bpm + ' bpm') : (d.finger_detected ? 'Calculating...' : '--');
+        document.getElementById('spo2Value').textContent = spo2 !== null ? (spo2 + ' %') : (d.finger_detected ? 'Calculating...' : '--');
 
         document.getElementById('fingerState').textContent = d.finger_detected ? 'yes' : 'no';
         document.getElementById('motorState').textContent = d.motor || 'stop';
