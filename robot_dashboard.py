@@ -45,7 +45,6 @@ from rpi_health_sensors import (
 # -----------------------------
 # Configuration
 # -----------------------------
-# L298N pins (BCM numbering) as provided by user
 IN1 = 23
 IN2 = 24
 IN3 = 25
@@ -85,15 +84,27 @@ face_state = {
 }
 
 
+def _write_face_state_snapshot(snapshot: dict) -> None:
+    """Write a snapshot dict to STATE_FILE atomically. No lock required."""
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f)
+        os.replace(tmp, STATE_FILE)
+    except Exception as e:
+        print(f"[FACE STATE] Write error: {e}")
+
+
 def write_face_state() -> None:
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(face_state, f)
-    os.replace(tmp, STATE_FILE)
+    """Synchronous write (used only at startup). Holds the lock briefly."""
+    with state_lock:
+        snapshot = dict(face_state)
+    _write_face_state_snapshot(snapshot)
 
 
 def set_face_message(message: str, mood: str = "") -> None:
+    """User-triggered update. The writer thread will flush it within ~1 s."""
     with state_lock:
         face_state["message"] = message
         if mood:
@@ -101,10 +112,18 @@ def set_face_message(message: str, mood: str = "") -> None:
         robot_state["message"] = message
         if mood:
             robot_state["mood"] = mood
-        try:
-            write_face_state()
-        except Exception as e:
-            print(f"[FACE STATE] Write error: {e}")
+
+
+# Dedicated writer thread: flush face_state at most once per second,
+# never blocking the sensor loop on SD-card I/O.
+def face_state_writer() -> None:
+    # Small delay so the initial synchronous write in __main__ can land first.
+    time.sleep(0.5)
+    while True:
+        with state_lock:
+            snapshot = dict(face_state)
+        _write_face_state_snapshot(snapshot)
+        time.sleep(1.0)
 
 
 # -----------------------------
@@ -141,7 +160,6 @@ def _set_motor(a, b, c, d, name: str) -> None:
 
 
 def move_forward():
-    # Remapped to match user's observed wiring/motor orientation
     _set_motor(GPIO.HIGH, GPIO.LOW, GPIO.LOW, GPIO.HIGH, "forward") if GPIO_AVAILABLE else _set_motor(1, 0, 0, 1, "forward")
 
 
@@ -203,11 +221,32 @@ def init_sensor():
 init_sensor()
 
 
+def temp_loop():
+    """DS18B20 reads run in their own thread so they never stall the MAX30102."""
+    global ds18b20_file
+    while True:
+        try:
+            if ds18b20_file is None:
+                ds18b20_file = find_ds18b20_device_file()
+
+            t = read_ds18b20_c(ds18b20_file)
+            if t is not None:
+                with state_lock:
+                    robot_state["temp_c"] = round(float(t), 2)
+                    face_state["temp_c"] = round(float(t), 2)
+            with state_lock:
+                robot_state["last_temp_time"] = time.strftime("%H:%M:%S")
+        except Exception as e:
+            print(f"[DS18B20] Loop error: {e}")
+        time.sleep(2.0)
+
+
 def sensor_loop():
-    global max_sensor, estimator, ds18b20_file
-    last_temp = 0.0
+    """Only drives the MAX30102 FIFO + estimator. Must stay fast (~50 ms)."""
+    global max_sensor, estimator
     last_max_retry = 0.0
     last_debug = 0.0
+    consecutive_errors = 0
 
     while True:
         try:
@@ -218,22 +257,6 @@ def sensor_loop():
                 last_max_retry = now
                 init_sensor()
 
-            # DS18B20 every 2 seconds
-            if now - last_temp >= 2.0:
-                try:
-                    if ds18b20_file is None:
-                        ds18b20_file = find_ds18b20_device_file()
-                    temp_c = read_ds18b20_c(ds18b20_file)
-                except Exception:
-                    temp_c = None
-                with state_lock:
-                    if temp_c is not None:
-                        robot_state["temp_c"] = round(float(temp_c), 2)
-                        face_state["temp_c"] = round(float(temp_c), 2)
-                    robot_state["last_temp_time"] = time.strftime("%H:%M:%S")
-                last_temp = now
-
-            # MAX30102 read (same logic as rpi_health_sensors.py)
             if max_sensor and estimator:
                 try:
                     reds, irs = max_sensor.read_fifo()
@@ -247,7 +270,6 @@ def sensor_loop():
                     with state_lock:
                         robot_state["finger_detected"] = bool(finger)
                         robot_state["last_sensor_time"] = time.strftime("%H:%M:%S")
-                        # Send raw numbers only (no percent/units in API/state)
                         if hr is not None:
                             robot_state["bpm"] = round(float(hr), 1)
                             face_state["bpm"] = round(float(hr), 1)
@@ -255,42 +277,47 @@ def sensor_loop():
                             robot_state["spo2"] = round(float(spo2), 1)
                             face_state["spo2"] = round(float(spo2), 1)
 
+                    consecutive_errors = 0
+
                     if now - last_debug >= 1.0:
                         ir_avg = int(sum(irs) / len(irs)) if irs else None
                         red_avg = int(sum(reds) / len(reds)) if reds else None
                         print(
                             f"[MAX30102] finger={finger} ir={ir_avg} red={red_avg} "
-                            f"bpm={robot_state.get('bpm')} spo2={robot_state.get('spo2')}"
+                            f"bpm={robot_state.get('bpm')} spo2={robot_state.get('spo2')} "
+                            f"ir_buf={len(estimator.ir_buffer)} red_buf={len(estimator.red_buffer)}"
                         )
                         last_debug = now
 
                 except OSError as e:
-                    print(f"[MAX30102] I2C read error: {e}")
-                    try:
-                        max_sensor.shutdown()
-                    except Exception:
-                        pass
-                    max_sensor = None
-                    estimator = None
-                    with state_lock:
-                        robot_state["max30102_available"] = False
-                    time.sleep(0.5)
+                    consecutive_errors += 1
+                    print(f"[MAX30102] I2C read error ({consecutive_errors}): {e}")
+                    if consecutive_errors >= 5:
+                        # Only now do we give up on the sensor — and reset the buffer.
+                        try:
+                            max_sensor.shutdown()
+                        except Exception:
+                            pass
+                        max_sensor = None
+                        estimator = None
+                        consecutive_errors = 0
+                        with state_lock:
+                            robot_state["max30102_available"] = False
+                        time.sleep(0.5)
+                    else:
+                        time.sleep(0.1)
 
-            # Persist face state for face.py (non-fatal)
-            try:
-                with state_lock:
-                    write_face_state()
-            except Exception as e:
-                print(f"[FACE STATE] Write error: {e}")
+            # NOTE: face_state is written by face_state_writer(), not here.
+            time.sleep(0.05)
 
         except Exception as e:
             print(f"[SENSOR LOOP] Error: {e}")
             time.sleep(0.5)
 
-        time.sleep(0.05)
-
 
 threading.Thread(target=sensor_loop, daemon=True).start()
+threading.Thread(target=temp_loop, daemon=True).start()
+threading.Thread(target=face_state_writer, daemon=True).start()
 
 
 # -----------------------------
@@ -642,12 +669,11 @@ def get_hr():
 
 if __name__ == "__main__":
     try:
+        # One synchronous write so face.py sees fresh state before Flask starts.
         with state_lock:
             robot_state["camera_status"] = camera_status
-            try:
-                write_face_state()
-            except Exception:
-                pass
+        write_face_state()
+
         print("[INFO] Starting dashboard on http://0.0.0.0:5000")
         app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
     except KeyboardInterrupt:
@@ -667,6 +693,11 @@ if __name__ == "__main__":
         try:
             if GPIO_AVAILABLE:
                 GPIO.cleanup()
+        except Exception:
+            pass
+        # Final face_state flush (best-effort).
+        try:
+            write_face_state()
         except Exception:
             pass
         print("[INFO] Clean exit.")
