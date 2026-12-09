@@ -233,17 +233,26 @@ class HeartRateSpO2Estimator:
         self.smooth: deque[float] = deque(maxlen=max(3, round(2 * self.sample_rate)))
         self.beat_intervals: deque[float] = deque(maxlen=5)
         self.hr_smooth: deque[float] = deque(maxlen=8)
-        self.spo2_smooth: deque[float] = deque(maxlen=8)
+        self.spo2_smooth: deque[float] = deque(maxlen=12)
         self.sample_index = 0
         self.last_peak_index: Optional[int] = None
         self.last_sample_at: Optional[float] = None
+        self.bad_samples = 0
+        self.last_good_hr: Optional[float] = None
+        self.last_good_spo2: Optional[float] = None
+        self.last_good_hr_at: Optional[float] = None
+        self.last_good_spo2_at: Optional[float] = None
 
     def add_samples(self, reds: list[int], irs: list[int]) -> None:
         # Every FIFO sample is evaluated, independent of batch size.
         for red, ir in zip(reds, irs):
             if ir < FINGER_THRESHOLD:
-                self.reset()
+                self.bad_samples += 1
+                # Don't reset on a single bad sample; tolerate brief drops.
+                if self.bad_samples >= 25:
+                    self.reset()
                 continue
+            self.bad_samples = 0
             self.red_buffer.append(red)
             self.ir_buffer.append(ir)
             self.sample_index += 1
@@ -273,28 +282,43 @@ class HeartRateSpO2Estimator:
 
     def finger_detected(self) -> bool:
         return (len(self.ir_buffer) >= 10 and self.last_sample_at is not None
-                and time.monotonic() - self.last_sample_at < 1.0)
+                and time.monotonic() - self.last_sample_at < 2.0)
 
     def get_hr(self) -> Optional[float]:
+        now = time.monotonic()
         if not self.finger_detected() or self.last_peak_index is None:
+            if self.last_good_hr is not None and self.last_good_hr_at and (now - self.last_good_hr_at) < 5:
+                return self.last_good_hr
             return None
         if (self.sample_index - self.last_peak_index) / self.sample_rate > 2.5:
             self.beat_intervals.clear()
             self.hr_smooth.clear()
+            if self.last_good_hr is not None and self.last_good_hr_at and (now - self.last_good_hr_at) < 5:
+                return self.last_good_hr
             return None
         if len(self.beat_intervals) < 2:
+            if self.last_good_hr is not None and self.last_good_hr_at and (now - self.last_good_hr_at) < 5:
+                return self.last_good_hr
             return None
         bpm = 60.0 / median(self.beat_intervals)
         if 30 <= bpm <= 200:
             self.hr_smooth.append(bpm)
-            return sum(self.hr_smooth) / len(self.hr_smooth)
+            hr = sum(self.hr_smooth) / len(self.hr_smooth)
+            self.last_good_hr = hr
+            self.last_good_hr_at = now
+            return hr
+        if self.last_good_hr is not None and self.last_good_hr_at and (now - self.last_good_hr_at) < 5:
+            return self.last_good_hr
         return None
 
     def get_spo2(self) -> Optional[float]:
         # Preserve the original empirical ratio-of-ratios formula.
         # A minimum four-second window is required; reject weak or clipped signals.
+        now = time.monotonic()
         n = round(4 * self.sample_rate)
         if not self.finger_detected() or len(self.ir_buffer) < n:
+            if self.last_good_spo2 is not None and self.last_good_spo2_at and (now - self.last_good_spo2_at) < 5:
+                return self.last_good_spo2
             return None
         ir = list(self.ir_buffer)[-n:]
         red = list(self.red_buffer)[-n:]
@@ -303,17 +327,25 @@ class HeartRateSpO2Estimator:
         if (ir_dc < FINGER_THRESHOLD or red_dc <= 0
                 or ir_ac < MIN_IR_SPAN or red_ac < MIN_RED_SPAN
                 or max(ir) >= 0x3FFFF or max(red) >= 0x3FFFF):
+            if self.last_good_spo2 is not None and self.last_good_spo2_at and (now - self.last_good_spo2_at) < 5:
+                return self.last_good_spo2
             return None
         ratio = (red_ac / red_dc) / (ir_ac / ir_dc)
         value = 110.0 - 25.0 * ratio
-        # Do not manufacture a lower bound of 70% for an invalid estimate.
         if value < 0:
+            if self.last_good_spo2 is not None and self.last_good_spo2_at and (now - self.last_good_spo2_at) < 5:
+                return self.last_good_spo2
             return None
         value = min(100.0, value)
         # Smooth to reduce jitter; keep only realistic readings.
         if 85.0 <= value <= 100.0:
             self.spo2_smooth.append(value)
-            return sum(self.spo2_smooth) / len(self.spo2_smooth)
+            spo2 = sum(self.spo2_smooth) / len(self.spo2_smooth)
+            self.last_good_spo2 = spo2
+            self.last_good_spo2_at = now
+            return spo2
+        if self.last_good_spo2 is not None and self.last_good_spo2_at and (now - self.last_good_spo2_at) < 5:
+            return self.last_good_spo2
         return None
 
 
