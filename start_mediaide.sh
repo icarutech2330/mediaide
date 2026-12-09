@@ -21,14 +21,10 @@ DASH_PID=$!
 # Give server time to start
 sleep 2
 
-# Open dashboard in browser (optional)
-if command -v chromium-browser >/dev/null 2>&1; then
-  chromium-browser --password-store=basic --app=http://localhost:5000 >/dev/null 2>&1 &
-elif command -v chromium >/dev/null 2>&1; then
-  chromium --password-store=basic --app=http://localhost:5000 >/dev/null 2>&1 &
-elif command -v xdg-open >/dev/null 2>&1; then
-  xdg-open http://localhost:5000 >/dev/null 2>&1 &
-fi
+# Website is opened from another device (not on this Pi).
+# If you ever want to open it locally, uncomment one of the lines below:
+# chromium-browser --password-store=basic --app=http://localhost:5000 >/dev/null 2>&1 &
+# xdg-open http://localhost:5000 >/dev/null 2>&1 &
 
 # Start face display (foreground)
 export DISPLAY=${DISPLAY:-:0}
