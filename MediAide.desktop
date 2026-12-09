@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=MediAide
+Comment=Start MediAide rover dashboard and face display
+Exec=bash -lc '$HOME/Desktop/mediaide/start_mediaide.sh'
+Icon=/home/pi/Desktop/mediaide/static/mediaide/logo.png
+Terminal=false
+Categories=Utility;
+StartupNotify=true
